@@ -1,13 +1,13 @@
 # FlashAttention Prefill: Partitioning Strategy and Cost Model
 
 ## Running Example Problem Configuration 
-\`\`\`
+```
 qo_len = 128       # Query/Output sequence length
 kv_len = 128       # Key/Value sequence length  
 HEAD_DIM = 64      # Head dimension
 num_heads = 1      # Number of attention heads
 num_groups = 1     # Number of query groups (GQA)
-\`\`\`
+```
 
 ## 1. Matrix Partitioning Hierarchy
 
@@ -40,20 +40,20 @@ When `NUM_WARPS_KV > 1`:
 - `CTA_TILE_KV = NUM_MMA_KV × NUM_WARPS_KV × 16`
 
 **Example with NUM_WARPS_KV=2, NUM_MMA_KV=4:**
-\`\`\`
+```
 CTA_TILE_KV = 4 × 2 × 16 = 128 columns of K,V
 
 Warp 0 (threadIdx.z=0): processes K[:, 0:64], V[:, 0:64]
 Warp 1 (threadIdx.z=1): processes K[:, 64:128], V[:, 64:128]
-\`\`\`
+```
 
 ### 1.4 Attention Computation Strategy
 
 **Step 1: Each warp computes PARTIAL attention results**
-\`\`\`
+```
 Warp 0: O_0 = softmax(Q @ K[:, 0:64]^T) @ V[:, 0:64]
 Warp 1: O_1 = softmax(Q @ K[:, 64:128]^T) @ V[:, 64:128]
-\`\`\`
+```
 
 **Step 2: Merge using FlashAttention formula**
 - Each warp maintains `(m_i, d_i, O_i)` for numerical stability
@@ -68,19 +68,19 @@ Warp 1: O_1 = softmax(Q @ K[:, 64:128]^T) @ V[:, 64:128]
 
 ### 2.1 Core Functions
 
-\`\`\`cpp
+```cpp
 get_num_warps_q(head_dim, num_warps)
 get_num_warps_kv(num_warps, num_warps_q)  
 get_num_mma_q(cta_tile_q, num_warps_q)
 FA2DetermineCtaTileQ(head_dim, num_warps)
-\`\`\`
+```
 
 ### 2.2 Decision Tree
 
 #### Step 1: Determine CTA_TILE_Q
 `FA2DetermineCtaTileQ(head_dim, num_warps)` decides query tile size:
 
-\`\`\`
+```
 if head_dim <= 64:
     if num_warps >= 8:
         CTA_TILE_Q = 32  # Larger tile for more warps
@@ -88,7 +88,7 @@ if head_dim <= 64:
         CTA_TILE_Q = 16  # Smaller tile for fewer warps
 else:  # head_dim > 64
     CTA_TILE_Q = 16      # Always smaller tile for larger head dims
-\`\`\`
+```
 
 **Rationale:** 
 - Larger head dimensions → more register pressure → smaller Q tiles
@@ -97,7 +97,7 @@ else:  # head_dim > 64
 #### Step 2: Determine NUM_WARPS_Q
 `get_num_warps_q(head_dim, num_warps)`:
 
-\`\`\`
+```
 if head_dim <= 64:
     if num_warps >= 8:
         NUM_WARPS_Q = 4  # More specialization along Q
@@ -108,7 +108,7 @@ else:  # head_dim > 64
         NUM_WARPS_Q = 2  # Moderate specialization
     else:
         NUM_WARPS_Q = num_warps  # All warps work on Q
-\`\`\`
+```
 
 **Rationale:**
 - With many warps (≥8), specialize: some warps focus on Q, others on KV
@@ -117,28 +117,27 @@ else:  # head_dim > 64
 #### Step 3: Determine NUM_WARPS_KV
 `get_num_warps_kv(num_warps, num_warps_q)`:
 
-\`\`\`cpp
+```cpp
 NUM_WARPS_KV = num_warps / num_warps_q
-\`\`\`
+```
 
 **Key Insight:** Total warps are partitioned between Q and KV dimensions:
-\`\`\`
+```
 num_warps = NUM_WARPS_Q × NUM_WARPS_KV
-\`\`\`
-
+```
 #### Step 4: Determine NUM_MMA_Q
 `get_num_mma_q(cta_tile_q, num_warps_q)`:
 
-\`\`\`cpp
+```cpp
 NUM_MMA_Q = cta_tile_q / (16 * num_warps_q)
-\`\`\`
+```
 
 **Meaning:** How many 16×16 MMA tiles each warp processes along Q dimension
 
 ### 2.3 Concrete Examples
 
 #### Example 1: Small Head Dimension, Few Warps
-\`\`\`
+```
 head_dim = 64
 num_warps = 4
 
@@ -149,10 +148,10 @@ num_warps = 4
 
 Configuration: [4 warps × 1 warp, 16 Q rows]
 All warps collaborate on same Q tile, no KV splitting needed.
-\`\`\`
+```
 
 #### Example 2: Small Head Dimension, Many Warps
-\`\`\`
+```
 head_dim = 64
 num_warps = 8
 
@@ -164,10 +163,10 @@ num_warps = 8
 Configuration: [4 warps × 2 warps, 32 Q rows]
 4 warps work on Q, 2 warps split KV sequence.
 threadblock_sync_mdo_states merges results from 2 KV warps.
-\`\`\`
+```
 
 #### Example 3: Large Head Dimension, Many Warps
-\`\`\`
+```
 head_dim = 128
 num_warps = 8
 
@@ -179,16 +178,16 @@ num_warps = 8
 Configuration: [2 warps × 4 warps, 16 Q rows]
 More KV splitting to handle large head dimension.
 threadblock_sync_mdo_states merges results from 4 KV warps.
-\`\`\`
+```
 
 ## 3. Why This Matters for threadblock_sync_mdo_states
 
 ### 3.1 When Synchronization is Needed
-\`\`\`cpp
+```cpp
 if constexpr (KTraits::NUM_WARPS_KV > 1) {
     // Merge partial results across warps
 }
-\`\`\`
+```
 
 Only when the KV dimension is split across multiple warps do we need to:
 1. Write each warp's `(O, m, d)` to shared memory
@@ -205,10 +204,10 @@ The kernel must correctly map:
 - `j` (accumulator row) → which output rows this thread owns
 
 **Critical mapping:**
-\`\`\`cpp
+```cpp
 smem_md[((warp_idx * NUM_WARPS_Q + get_warp_idx_q(tid.y)) * NUM_MMA_Q + mma_q) * 
         NARPT + j) * GROUPS_PER_WARP + lane_group_idx]
-\`\`\`
+```
 
 This ensures each thread reads/writes the correct `(m, d)` values for the output rows it's responsible for.
 
